@@ -90,8 +90,10 @@ fi
 
 run "committing the version bump" \
     git add vxcutter.py
-run "committing" \
-    git commit -m "release $TAG"
+if ! git diff --cached --quiet; then
+    run "committing" \
+        git commit -m "release $TAG"
+fi
 run "tagging $TAG" \
     git tag -a "$TAG" -m "vxcutter $VERSION"
 run "pushing main and tags" \
