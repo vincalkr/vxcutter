@@ -3,6 +3,13 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.1] - 2026-12-11
+
+### Fixed
+- Merge window "Add files…": `Gtk.FileDialog.open_multiple_finish` returns
+  a Gio.ListModel of GFile, not an object with `get_paths()`; the callback
+  raised AttributeError and no files were added
+
 ## [1.1.0] - 2026-12-11
 
 ### Added

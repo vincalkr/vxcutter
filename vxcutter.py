@@ -811,7 +811,12 @@ def gui_main(initial: str | None) -> int:
                 files = dialog.open_multiple_finish(result)
             except Exception:
                 return  # cancelled
-            self.paths.extend(files.get_paths())
+            # open_multiple_finish returns a Gio.ListModel of GFile
+            for i in range(files.get_n_items()):
+                gfile = files.get_item(i)
+                path = gfile.get_path() if gfile else None
+                if path:
+                    self.paths.append(path)
             self.refresh()
 
         # ---------------- merging
