@@ -47,6 +47,20 @@ python3 vxcutter.py --cli input.webm -s 0:05 -e 1:20 output.webm
 python3 vxcutter.py --cli -a input.webm -s 0:05 -e 1:20 output.webm
 ```
 
+### Merging videos
+
+GUI: the **Merge…** button (top bar) opens a window where you add files,
+reorder them with Up/Down, remove them and press **Merge**.
+
+```sh
+python3 vxcutter.py --merge -o merged.webm part1.webm part2.webm
+```
+
+When all inputs share codec, resolution and audio codec the merge uses the
+ffmpeg concat demuxer (**stream copy**: instant, zero quality loss);
+otherwise it re-encodes with the concat filter, scaling each segment to the
+first input's resolution.
+
 ### Tests
 
 ```sh

@@ -16,12 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import vxcutter
 
 
-def make_test_video(path: str, duration: int = 6) -> None:
+def make_test_video(path: str, duration: int = 6,
+                    size: str = "160x120") -> None:
     """Generate a small H.264 test video with a keyframe every second."""
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error",
          "-f", "lavfi", "-i",
-         f"testsrc2=duration={duration}:size=160x120:rate=25",
+         f"testsrc2=duration={duration}:size={size}:rate=25",
          "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
          path],
         check=True, capture_output=True)
@@ -188,6 +189,32 @@ class TestCutting(unittest.TestCase):
         self.assertEqual(rc, 0)
         out_frames = count_frames(dst, 0.0, 2.0)
         self.assertLessEqual(abs(out_frames - src_frames), 1)
+
+    def test_merge_stream_copy(self):
+        v2 = str(Path(self.tmp.name) / "test2.mp4")
+        make_test_video(v2)
+        dst = str(Path(self.tmp.name) / "merged.mp4")
+        rc, method = vxcutter.merge_videos([self.video, v2], dst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(method, "stream copy")
+        self.assertAlmostEqual(probe_duration(dst), 12.0, delta=0.3)
+        self.assertEqual(probe_codec(dst), probe_codec(self.video))
+
+    def test_merge_reencode_different_resolution(self):
+        v2 = str(Path(self.tmp.name) / "test_big.mp4")
+        make_test_video(v2, size="320x240")
+        dst = str(Path(self.tmp.name) / "merged_re.mp4")
+        rc, method = vxcutter.merge_videos([self.video, v2], dst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(method, "re-encoded")
+        self.assertAlmostEqual(probe_duration(dst), 12.0, delta=0.3)
+        # scaled to the first input's resolution
+        self.assertEqual(vxcutter.probe_params(dst)["width"], 160)
+        self.assertEqual(vxcutter.probe_params(dst)["height"], 120)
+
+    def test_merge_needs_two_inputs(self):
+        with self.assertRaises(ValueError):
+            vxcutter.merge_videos([self.video], "/tmp/x.mp4")
 
     def test_cli_main(self):
         dst = str(Path(self.tmp.name) / "cli_cut.mp4")

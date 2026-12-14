@@ -18,6 +18,7 @@ Times can be written as SS, MM:SS or HH:MM:SS(.mmm).
 __version__ = "1.0.0"
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -160,6 +161,10 @@ def run_cut(src: str, start: float, end: float, dst: str,
     else:
         cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
     cmd.append(dst)
+    return _run_ffmpeg(cmd, on_output)
+
+
+def _run_ffmpeg(cmd: list[str], on_output=None) -> int:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     if on_output:
@@ -169,9 +174,115 @@ def run_cut(src: str, start: float, end: float, dst: str,
     return proc.returncode
 
 
+# ---------------------------------------------------------------- merging
+
+def probe_params(path: str) -> dict:
+    """Codec/resolution of the first video and audio streams."""
+    info = ffprobe_json(["-show_entries",
+                         "stream=codec_type,codec_name,width,height", path])
+    v = a = None
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "video" and v is None:
+            v = s
+        elif s.get("codec_type") == "audio" and a is None:
+            a = s
+    return {
+        "vcodec": v.get("codec_name") if v else None,
+        "width": v.get("width") if v else None,
+        "height": v.get("height") if v else None,
+        "acodec": a.get("codec_name") if a else None,
+    }
+
+
+def encoder_args_for_codec(codec: str) -> list[str]:
+    return _CODEC_ENCODERS.get(codec, _CODEC_ENCODERS["h264"])
+
+
+_AUDIO_CODEC_ENCODERS = {
+    "opus":   ["-c:a", "libopus", "-b:a", "128k"],
+    "vorbis": ["-c:a", "libvorbis", "-q:a", "5"],
+    "aac":    ["-c:a", "aac", "-b:a", "160k"],
+    "mp3":    ["-c:a", "libmp3lame", "-q:a", "4"],
+    "flac":   ["-c:a", "flac"],
+}
+
+
+def audio_args_for_codec(codec: str) -> list[str]:
+    return _AUDIO_CODEC_ENCODERS.get(codec, ["-c:a", "aac", "-b:a", "160k"])
+
+
+def merge_videos(inputs: list[str], dst: str, on_output=None,
+                 force_reencode: bool = False):
+    """Merge two or more videos into dst.
+
+    Uses the ffmpeg concat demuxer (stream copy, instant) when all inputs
+    share codec, resolution and audio codec; otherwise re-encodes with the
+    concat filter, scaling segments to the first input's resolution.
+    Returns (exit_code, method).
+    """
+    if len(inputs) < 2:
+        raise ValueError("at least two inputs are required")
+    params = [probe_params(p) for p in inputs]
+    if force_reencode or any(p != params[0] for p in params):
+        rc = merge_reencode(inputs, dst, params[0], on_output)
+        return rc, "re-encoded"
+
+    import tempfile
+    fd, listpath = tempfile.mkstemp(suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            for p in inputs:
+                f.write("file '%s'\n" % p.replace("'", "'\\''"))
+        cmd = ["ffmpeg", "-y", "-v", "error", "-stats",
+               "-f", "concat", "-safe", "0", "-i", listpath,
+               "-c", "copy", "-avoid_negative_ts", "make_zero", dst]
+        return _run_ffmpeg(cmd, on_output), "stream copy"
+    finally:
+        os.unlink(listpath)
+
+
+def merge_reencode(inputs: list[str], dst: str, first_params: dict,
+                   on_output=None) -> int:
+    """Re-encoding merge via the concat filter (handles differing inputs)."""
+    n = len(inputs)
+    w, h = first_params["width"], first_params["height"]
+    has_audio = all(probe_params(p)["acodec"] for p in inputs)
+
+    cmd = ["ffmpeg", "-y", "-v", "error", "-stats"]
+    for p in inputs:
+        cmd += ["-i", p]
+    parts = [f"[{i}:v]scale={w}:{h}[v{i}]" for i in range(n)]
+    if has_audio:
+        parts += [f"[{i}:a]anull[a{i}]" for i in range(n)]
+        seg = "".join(f"[v{i}][a{i}]" for i in range(n))
+    else:
+        seg = "".join(f"[v{i}]" for i in range(n))
+    parts.append(f"{seg}concat=n={n}:v=1:a={1 if has_audio else 0}[ov]"
+                 + ("[oa]" if has_audio else ""))
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[ov]"]
+    if has_audio:
+        cmd += ["-map", "[oa]"] + audio_args_for_codec(first_params["acodec"])
+    cmd += encoder_args_for_codec(first_params["vcodec"])
+    cmd += ["-fps_mode", "passthrough", "-enc_time_base", "-1", dst]
+    return _run_ffmpeg(cmd, on_output)
+
+
 # ---------------------------------------------------------------- CLI mode
 
 def cli_main(argv: list[str]) -> int:
+    if "--merge" in argv:
+        ap = argparse.ArgumentParser(
+            prog="vxcutter --merge",
+            description="Merge videos (stream copy when all inputs share "
+                        "codec/resolution, re-encode otherwise)")
+        ap.add_argument("-o", "--output", required=True, help="merged output")
+        ap.add_argument("inputs", nargs="+", help="videos to merge, in order")
+        a = ap.parse_args([x for x in argv if x != "--merge"])
+        rc, method = merge_videos(a.inputs, a.output)
+        if rc == 0:
+            print(f"Done ({method}): {a.output}")
+        return rc
+
     ap = argparse.ArgumentParser(description="Cut videos without re-encoding")
     ap.add_argument("--cli", action="store_true", help="command-line mode")
     ap.add_argument("--version", action="version",
@@ -208,7 +319,7 @@ def gui_main(initial: str | None) -> int:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("GdkPixbuf", "2.0")
-    from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib
+    from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango
     import warnings
     warnings.filterwarnings("ignore",
                             message="Gdk.Texture.new_for_pixbuf is deprecated")
@@ -242,9 +353,12 @@ def gui_main(initial: str | None) -> int:
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             btn_open = Gtk.Button(label="Open video…")
             btn_open.connect("clicked", self.on_open)
+            btn_merge = Gtk.Button(label="Merge…")
+            btn_merge.connect("clicked", self.on_merge)
             self.file_label = Gtk.Label(label="No video open", xalign=0)
             self.file_label.set_hexpand(True)
             top.append(btn_open)
+            top.append(btn_merge)
             top.append(self.file_label)
             root.append(top)
 
@@ -331,6 +445,17 @@ def gui_main(initial: str | None) -> int:
                 self.load_video(initial)
 
         # ---------------- video loading
+
+        def on_merge(self, _btn):
+            """Open (or raise) the merge window."""
+            if getattr(self, "_merge_win", None) is not None:
+                self._merge_win.present()
+                return
+            win = MergeWindow(self.get_application(), self)
+            win.connect("close-request",
+                        lambda *_: setattr(self, "_merge_win", None))
+            self._merge_win = win
+            win.present()
 
         def on_open(self, _btn):
             dialog = Gtk.FileDialog(title="Open video")
@@ -573,6 +698,160 @@ def gui_main(initial: str | None) -> int:
                         self.status.set_text(f"Saved: {dst}")
                     else:
                         self.status.set_text(f"ffmpeg error (code {rc}).")
+                    return False
+                GLib.idle_add(done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    class MergeWindow(Gtk.ApplicationWindow):
+        """Window to merge two or more videos, in order."""
+
+        def __init__(self, app, parent):
+            super().__init__(application=app, title="Merge videos")
+            self.set_default_size(640, 420)
+            self.set_transient_for(parent)
+            self.paths: list[str] = []
+            self._selected = -1
+            self._busy = False
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            root.set_margin_top(8); root.set_margin_bottom(8)
+            root.set_margin_start(10); root.set_margin_end(10)
+            self.set_child(root)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.btn_add = Gtk.Button(label="Add files…")
+            self.btn_add.connect("clicked", self.on_add)
+            self.btn_up = Gtk.Button(label="Up")
+            self.btn_up.connect("clicked", lambda *_: self.move(-1))
+            self.btn_down = Gtk.Button(label="Down")
+            self.btn_down.connect("clicked", lambda *_: self.move(1))
+            self.btn_rm = Gtk.Button(label="Remove")
+            self.btn_rm.connect("clicked", self.on_remove)
+            for w in (self.btn_add, self.btn_up, self.btn_down, self.btn_rm):
+                top.append(w)
+            root.append(top)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_vexpand(True)
+            self.listbox = Gtk.ListBox()
+            self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.listbox.connect("row-selected", self.on_select)
+            scroll.set_child(self.listbox)
+            root.append(scroll)
+
+            act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.btn_merge = Gtk.Button(label="✂  Merge")
+            self.btn_merge.add_css_class("suggested-action")
+            self.btn_merge.connect("clicked", self.on_merge)
+            act.append(self.btn_merge)
+            root.append(act)
+
+            self.status = Gtk.Label(label="Add at least two videos.", xalign=0)
+            self.status.add_css_class("dim-label")
+            root.append(self.status)
+
+            self.refresh()
+
+        # ---------------- list management
+
+        def refresh(self):
+            while (row := self.listbox.get_row_at_index(0)) is not None:
+                self.listbox.remove(row)
+            for i, p in enumerate(self.paths):
+                row = Gtk.ListBoxRow()
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                              spacing=8)
+                lbl = Gtk.Label(label=f"{i + 1}. {Path(p).name}", xalign=0)
+                lbl.set_hexpand(True)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                box.append(lbl)
+                row.set_child(box)
+                self.listbox.append(row)
+            self._update_buttons()
+
+        def _update_buttons(self):
+            n = len(self.paths)
+            self.btn_merge.set_sensitive(n >= 2 and not self._busy)
+            self.btn_up.set_sensitive(self._selected > 0 and not self._busy)
+            self.btn_down.set_sensitive(
+                0 <= self._selected < n - 1 and not self._busy)
+            self.btn_rm.set_sensitive(
+                self._selected >= 0 and not self._busy)
+
+        def on_select(self, _listbox, row):
+            self._selected = row.get_index() if row else -1
+            self._update_buttons()
+
+        def move(self, delta):
+            i, j = self._selected, self._selected + delta
+            if 0 <= i < len(self.paths) and 0 <= j < len(self.paths):
+                self.paths[i], self.paths[j] = self.paths[j], self.paths[i]
+                self._selected = j
+                self.refresh()
+
+        def on_remove(self, _btn):
+            if 0 <= self._selected < len(self.paths):
+                del self.paths[self._selected]
+                self._selected = -1
+                self.refresh()
+
+        def on_add(self, _btn):
+            dialog = Gtk.FileDialog(title="Add videos")
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            f = Gtk.FileFilter()
+            f.set_name("All videos")
+            f.add_mime_type("video/*")
+            filters.append(f)
+            dialog.set_filters(filters)
+            dialog.open_multiple(self.get_root(), None, self._added)
+
+        def _added(self, dialog, result):
+            try:
+                files = dialog.open_multiple_finish(result)
+            except Exception:
+                return  # cancelled
+            self.paths.extend(files.get_paths())
+            self.refresh()
+
+        # ---------------- merging
+
+        def on_merge(self, _btn):
+            if self._busy or len(self.paths) < 2:
+                return
+            suggested = "merged" + Path(self.paths[0]).suffix
+            dialog = Gtk.FileDialog(title="Save merged video")
+            dialog.set_initial_name(suggested)
+            dialog.save(self.get_root(), None, self._merged_chosen)
+
+        def _merged_chosen(self, dialog, result):
+            try:
+                f = dialog.save_finish(result)
+            except Exception:
+                return
+            if not f:
+                return
+            dst = f.get_path()
+            inputs = list(self.paths)
+            self._busy = True
+            self._update_buttons()
+            self.status.set_text("Merging…")
+
+            def worker():
+                try:
+                    rc, method = merge_videos(inputs, dst)
+                except Exception as e:
+                    rc, method = 1, str(e)
+
+                def done():
+                    self._busy = False
+                    self._update_buttons()
+                    if rc == 0:
+                        self.status.set_text(
+                            f"Merged {len(inputs)} videos ({method}): {dst}")
+                    else:
+                        self.status.set_text(
+                            f"Merge failed ({method}, code {rc}): {e}")
                     return False
                 GLib.idle_add(done)
 

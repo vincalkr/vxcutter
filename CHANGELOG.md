@@ -3,6 +3,14 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.0] - 2026-12-11
+
+### Added
+- Video merging: GUI "Merge…" window (add, reorder, remove) and CLI
+  `--merge -o out in1 in2 ...`; stream-copy concat when all inputs share
+  codec/resolution/audio codec, re-encode with the concat filter
+  (scaled to the first input's resolution) otherwise
+
 ## [1.0.0] - 2026-12-11
 
 First complete release.
