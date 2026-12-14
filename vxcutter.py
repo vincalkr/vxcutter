@@ -15,7 +15,7 @@ CLI usage:  python3 vxcutter.py --cli input -s START -e END output
 Times can be written as SS, MM:SS or HH:MM:SS(.mmm).
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import argparse
 import os
